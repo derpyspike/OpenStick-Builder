@@ -111,6 +111,16 @@ dongie-rs, dongie-ims and muxtastic are built from source at the tags in [`confi
   ```
   sudo apt install fastboot
   ```
+- Or, with Nix, the pinned set we flash with (edl at a fixed commit, fastboot/adb/simg2img,
+  and the MSM8916 eMMC loader checked by sha256):
+  ```shell
+  nix develop .#flash
+  edl printgpt --loader=$OPENSTICK_LOADER
+  ```
+  The versions are in `flake.nix` (`flash`) and `flake.lock` (nixpkgs). libusb is found
+  without `LD_LIBRARY_PATH`; for access as a normal user the stick in EDL mode (05c6:9008)
+  still needs a udev rule (e.g. edl's `Drivers/51-edl.rules`). [openstick-installer](https://github.com/Basistiy/openstick-installer)
+  also runs in this shell (`python main.py`) and then uses its `edl`.
 
 ### Steps
 - Ensure that your device is running the stock firmware

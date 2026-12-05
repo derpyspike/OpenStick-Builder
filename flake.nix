@@ -5,6 +5,8 @@
   # nix build .#extras      -> rootfs/ (the tree build_extras.sh stages into dist/) + files/ (source archives)
   # nix build .#dongie      -> bin/{dongie,dongie-ims} (static aarch64) + sources/*.tar.xz
   # nix develop             -> shell with the Rust/Go toolchains and linters
+  # nix develop .#flash      -> flashing tools, pinned: edl, fastboot/adb, the MSM8916 loader
+  # nix run .#edl -- ...     -> just edl
   #
   # Use the Nix-built dongie in a normal image build:
   #   sudo DONGIE_PREBUILT=$(nix build --print-out-paths .#dongie) ./build.sh
@@ -27,6 +29,8 @@
       forAll = f: lib.genAttrs systems (system: f (import nixpkgs {
         inherit system;
         overlays = [ (import rust-overlay) ];
+        # edl ships Qualcomm loaders, so nixpkgs marks it unfree; allow that one only
+        config.allowUnfreePredicate = p: builtins.elem (lib.getName p) [ "edl" "edlclient" ];
       }));
 
       # configs/extras/dongie-versions: KEY=value lines, shared with build_extras.sh
@@ -54,6 +58,17 @@
       tailscale-tgz = builtins.fetchurl {
         url = "https://pkgs.tailscale.com/stable/tailscale_${versions.TAILSCALE_VERSION}_arm64.tgz";
         sha256 = versions.TAILSCALE_SHA256;
+      };
+
+      # Flashing: the edl commit and loader we flash the sticks with.
+      flash = {
+        # bkerler/edl, version 3.62 (2026-09-19), with its Loaders submodule
+        edlRev = "1cda1a616748d608667b2d13b73a28d3197ceb45";
+        edlHash = "sha256-cMb7HeaDKBRVVmt9yWwGfiAlw4J44Sl9DN8fB0lAQ7E=";
+        # MSM8916 eMMC firehose loader as bundled by Basistiy/openstick-installer
+        # (commit 5978163); sha256 hex 959439aa5864685999b713c3ed12ad5fa408149648b670a9a9ef77bcc9dcab14
+        loaderUrl = "https://raw.githubusercontent.com/Basistiy/openstick-installer/597816370632b2cbc34c0a83d8e2030fceb802bc/loaders/prog_emmc_firehose_8916.mbn";
+        loaderHash = "sha256-lZQ5qlhkaFmZtxPD7RKtX6QIFJZItnCpqe93vMncqxQ=";
       };
 
       tarFlags = "--sort=name --mtime=@1 --owner=0 --group=0 --numeric-owner";
@@ -161,13 +176,66 @@
             DIST=$out/rootfs DONGIE_PREBUILT=${dongie} TAILSCALE_TGZ=${tailscale-tgz} WITH_MUXTASTIC=0 WITH_LEVICULUM=0 sh -e scripts/build_extras.sh
             mv files $out/files
           '';
+
+          # nixpkgs' edl recipe at our commit (newer than nixpkgs': pyproject build)
+          edl = pkgs.edl.overridePythonAttrs (old: {
+            pname = "edlclient"; # its name in pyproject.toml
+            version = "3.62-unstable-2026-09-19";
+            src = pkgs.fetchFromGitHub {
+              owner = "bkerler";
+              repo = "edl";
+              rev = flash.edlRev;
+              fetchSubmodules = true;
+              hash = flash.edlHash;
+            };
+            format = null;
+            pyproject = true;
+            build-system = [ pkgs.python3Packages.setuptools ];
+            postPatch = "";
+            dependencies = with pkgs.python3Packages; [
+              pyusb pyserial docopt pycryptodome pycryptodomex lxml colorama
+              capstone keystone-engine pylzma paramiko passlib requests
+            ];
+            propagatedBuildInputs = [ ];
+            # Exscript (not in nixpkgs) is only used by the telnet helpers in
+            # edlclient/Tools (enableadb, boottodwnload, sierrakeygen), not by edl
+            pythonRemoveDeps = [ "Exscript" ];
+            pythonRelaxDeps = true;
+          });
+
+          firehose-8916 = pkgs.fetchurl {
+            name = "prog_emmc_firehose_8916.mbn";
+            url = flash.loaderUrl;
+            hash = flash.loaderHash;
+          };
         in
         {
-          inherit dongie-rs dongie-ims dongie-sources dongie extras;
+          inherit dongie-rs dongie-ims dongie-sources dongie extras edl firehose-8916;
           default = extras;
         });
 
       devShells = forAll (pkgs: {
+        # Flashing and backups. pyusb in nixpkgs finds libusb by itself (no
+        # LD_LIBRARY_PATH); the USB device still needs a udev rule (05c6:9008,
+        # e.g. edl's Drivers/51-edl.rules) for access without root.
+        # Basistiy's openstick-installer runs in here too (python main.py): it
+        # uses the edl from PATH.
+        flash = pkgs.mkShell {
+          packages = [
+            self.packages.${pkgs.stdenv.hostPlatform.system}.edl
+            pkgs.android-tools # fastboot, adb, simg2img
+            pkgs.usbutils
+            (pkgs.python3.withPackages (p: with p; [
+              pyusb pyserial docopt colorama pycryptodome pycryptodomex lxml
+              capstone cryptography requests rich
+            ]))
+          ];
+          OPENSTICK_LOADER = self.packages.${pkgs.stdenv.hostPlatform.system}.firehose-8916;
+          shellHook = ''
+            echo "flash tools: edl ${flash.edlRev}, $(fastboot --version | head -n 1)"
+            echo "MSM8916 loader: \$OPENSTICK_LOADER (edl ... --loader=\$OPENSTICK_LOADER)"
+          '';
+        };
         default = pkgs.mkShell {
           packages = [
             (pkgs.rust-bin.stable.latest.default.override { targets = [ "aarch64-unknown-linux-musl" ]; })
